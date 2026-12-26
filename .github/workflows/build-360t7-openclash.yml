@@ -21,124 +21,139 @@ jobs:
       - name: Checkout workflow repo
         uses: actions/checkout@v4
 
-      - name: 1. 清理 Runner 磁盘空间并安装编译依赖
+      - name: 1. 深度清理磁盘并用官方脚本安装编译依赖
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /opt/hostedtoolcache/CodeQL
-          sudo apt-get update -y
-          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
-            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
-            g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev \
-            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
-            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build \
-            p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils python3-pyelftools \
-            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget \
-            xmlto xxd zlib1g-dev zstd
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+            /usr/local/share/boost /opt/hostedtoolcache /usr/local/graalvm /usr/local/.ghcup
+          sudo docker image prune -af || true
+          sudo swapoff -a && sudo rm -f /mnt/swapfile || true
+          sudo bash -c 'bash <(curl -s https://build-scripts.immortalwrt.org/init_build_environment.sh)'
           df -h
 
       - name: 2. 拉取 padavanonly 源码 (openwrt-24.10-6.6)
         run: |
           git clone -b $REPO_BRANCH --single-branch --depth=1 $REPO_URL openwrt
 
-      - name: 3. 更新 Feeds 并拉取官方 OpenClash
+      - name: 3. 更新 Feeds 并拉取官方 OpenClash（防重名冲突）
         working-directory: openwrt
         run: |
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-          # 仅提取官方最新 luci-app-openclash，避免引入杂乱插件库
+          # 清除 feeds 中可能已存在的同名包，再放入官方 OpenClash
+          rm -rf feeds/luci/applications/luci-app-openclash \
+                 package/feeds/luci/luci-app-openclash \
+                 package/luci-app-openclash
           git clone --depth=1 -b master https://github.com/vernesong/OpenClash.git /tmp/OpenClash
-          rm -rf package/luci-app-openclash
           cp -r /tmp/OpenClash/luci-app-openclash package/luci-app-openclash
           rm -rf /tmp/OpenClash
 
-     - name: 4. 精简配置：锁定 360T7 并统一 SSL 后端为 OpenSSL
-     working-directory: openwrt
-     run: |
-       cp -f defconfig/mt7981-ax3000.config .config
+      - name: 4. 精简配置：锁定 360T7 并统一 SSL 后端为 OpenSSL
+        working-directory: openwrt
+        run: |
+          # 以官方 MT7981 稳定预设为底座，保留闭源无线驱动与底层硬件加速模块
+          cp -f defconfig/mt7981-ax3000.config .config
 
-       # 1) 清除多机型配置，仅锁定 qihoo_360t7
-       sed -i '/CONFIG_TARGET_MULTI_PROFILE/d' .config
-       sed -i '/CONFIG_TARGET_ALL_PROFILES/d' .config
-       sed -i '/CONFIG_TARGET_PER_DEVICE_ROOTFS/d' .config
-       sed -i '/CONFIG_TARGET_DEVICE_/d' .config
-       sed -i '/CONFIG_TARGET_mediatek_filogic_DEVICE_/d' .config
-       sed -i '/CONFIG_TARGET_mediatek_mt7981_DEVICE_/d' .config
+          # 1) 关闭多机型打包，清除其他所有机型，仅锁定 qihoo_360t7
+          sed -i '/CONFIG_TARGET_MULTI_PROFILE/d' .config
+          sed -i '/CONFIG_TARGET_ALL_PROFILES/d' .config
+          sed -i '/CONFIG_TARGET_PER_DEVICE_ROOTFS/d' .config
+          sed -i '/CONFIG_TARGET_DEVICE_/d' .config
+          sed -i '/CONFIG_TARGET_mediatek_filogic_DEVICE_/d' .config
+          sed -i '/CONFIG_TARGET_mediatek_mt7981_DEVICE_/d' .config
 
-       # 2) 彻底清除易触发文件冲突的旧条目（SSL 库、dnsmasq、ip-tiny）
-       sed -i '/CONFIG_PACKAGE_luci-ssl/d' .config
-       sed -i '/CONFIG_PACKAGE_libustream-/d' .config
-       sed -i '/CONFIG_PACKAGE_px5g-mbedtls/d' .config
-       sed -i '/CONFIG_PACKAGE_dnsmasq/d' .config
-       sed -i '/CONFIG_PACKAGE_ip-tiny/d' .config
+          # 2) 彻底清除易在 package/install 阶段撞车的旧条目（SSL 库、dnsmasq、ip-tiny）
+          sed -i '/CONFIG_PACKAGE_luci-ssl/d' .config
+          sed -i '/CONFIG_PACKAGE_libustream-/d' .config
+          sed -i '/CONFIG_PACKAGE_px5g-/d' .config
+          sed -i '/CONFIG_PACKAGE_dnsmasq/d' .config
+          sed -i '/CONFIG_PACKAGE_ip-tiny/d' .config
 
-       # 3) 剔除多余 luci-app、语言包与主题（保留 mtwifi/mtk/firewall 及原生包管理器）
-       sed -i -E '/^CONFIG_PACKAGE_luci-app-(mtwifi|mtk|firewall|opkg|package-manager)/! { /^CONFIG_PACKAGE_luci-app-/d; }' .config
-       sed -i '/^CONFIG_PACKAGE_luci-i18n-/d' .config
-       sed -i '/^CONFIG_PACKAGE_luci-theme-/d' .config
+          # 3) 剔除多余 luci-app、语言包与主题（保留 mtwifi/mtk/firewall 及原生包管理器）
+          sed -i -E '/^CONFIG_PACKAGE_luci-app-(mtwifi|mtk|firewall|opkg|package-manager)/! { /^CONFIG_PACKAGE_luci-app-/d; }' .config
+          sed -i '/^CONFIG_PACKAGE_luci-i18n-/d' .config
+          sed -i '/^CONFIG_PACKAGE_luci-theme-/d' .config
 
-       # 4) 写入精简配置：统一使用 OpenSSL 后端 + OpenClash 依赖
-       cat >> .config << 'EOF'
-       CONFIG_TARGET_mediatek=y
-       CONFIG_TARGET_mediatek_filogic=y
-       CONFIG_TARGET_mediatek_filogic_DEVICE_qihoo_360t7=y
+          # 4) 写入精简配置：统一使用 OpenSSL 后端 + OpenClash (Firewall4 / nftables) 依赖
+          cat >> .config << 'EOF'
+          # --- 目标机型锁定 ---
+          CONFIG_TARGET_mediatek=y
+          CONFIG_TARGET_mediatek_filogic=y
+          CONFIG_TARGET_mediatek_filogic_DEVICE_qihoo_360t7=y
 
-       CONFIG_PACKAGE_luci=y
-       CONFIG_PACKAGE_luci-theme-bootstrap=y
-       CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
-       CONFIG_PACKAGE_luci-app-firewall=y
-       CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y
+          # --- 基础 LuCI 与最轻量稳定的 Bootstrap 主题 ---
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-theme-bootstrap=y
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+          CONFIG_PACKAGE_luci-app-firewall=y
+          CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y
 
-       # 统一 SSL 后端为 OpenSSL，禁用 mbedtls / wolfssl 防止 libustream-ssl.so 冲突
-       # CONFIG_PACKAGE_luci-ssl is not set
-       # CONFIG_PACKAGE_libustream-mbedtls is not set
-       # CONFIG_PACKAGE_libustream-wolfssl is not set
-       # CONFIG_PACKAGE_px5g-mbedtls is not set
-       CONFIG_PACKAGE_luci-ssl-openssl=y
-       CONFIG_PACKAGE_libustream-openssl=y
+          # --- 统一 SSL 后端为 OpenSSL，禁用 mbedtls / wolfssl 防止 libustream-ssl.so 冲突 ---
+          # CONFIG_PACKAGE_luci-ssl is not set
+          # CONFIG_PACKAGE_libustream-mbedtls is not set
+          # CONFIG_PACKAGE_libustream-wolfssl is not set
+          # CONFIG_PACKAGE_px5g-mbedtls is not set
+          CONFIG_PACKAGE_luci-ssl-openssl=y
+          CONFIG_PACKAGE_libustream-openssl=y
 
-       # 严格关闭精简版 dnsmasq 与 ip-tiny
-       # CONFIG_PACKAGE_dnsmasq is not set
-       # CONFIG_PACKAGE_ip-tiny is not set
-       CONFIG_PACKAGE_dnsmasq-full=y
-       CONFIG_PACKAGE_dnsmasq_full_dhcpv6=y
-       CONFIG_PACKAGE_dnsmasq_full_ipset=y
-       CONFIG_PACKAGE_dnsmasq_full_nftset=y
+          # --- 严格关闭精简版 dnsmasq 与 ip-tiny，防止与 full 版本文件冲突 ---
+          # CONFIG_PACKAGE_dnsmasq is not set
+          # CONFIG_PACKAGE_ip-tiny is not set
+          CONFIG_PACKAGE_dnsmasq-full=y
+          CONFIG_PACKAGE_dnsmasq_full_dhcpv6=y
+          CONFIG_PACKAGE_dnsmasq_full_ipset=y
+          CONFIG_PACKAGE_dnsmasq_full_nftset=y
 
-       # OpenClash 及核心依赖
-       CONFIG_PACKAGE_luci-app-openclash=y
-       CONFIG_PACKAGE_luci-compat=y
-       CONFIG_PACKAGE_bash=y
-       CONFIG_PACKAGE_curl=y
-       CONFIG_PACKAGE_ca-bundle=y
-       CONFIG_PACKAGE_ip-full=y
-       CONFIG_PACKAGE_ruby=y
-       CONFIG_PACKAGE_ruby-yaml=y
-       CONFIG_PACKAGE_unzip=y
-       CONFIG_PACKAGE_kmod-tun=y
-       CONFIG_PACKAGE_kmod-inet-diag=y
-       CONFIG_PACKAGE_kmod-nft-tproxy=y
-       EOF
+          # --- OpenClash 及 Firewall4 (nftables) 完整依赖 ---
+          CONFIG_PACKAGE_luci-app-openclash=y
+          CONFIG_PACKAGE_luci-compat=y
+          CONFIG_PACKAGE_bash=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_ca-bundle=y
+          CONFIG_PACKAGE_ip-full=y
+          CONFIG_PACKAGE_ruby=y
+          CONFIG_PACKAGE_ruby-yaml=y
+          CONFIG_PACKAGE_unzip=y
+          CONFIG_PACKAGE_kmod-tun=y
+          CONFIG_PACKAGE_kmod-inet-diag=y
+          CONFIG_PACKAGE_kmod-nft-tproxy=y
 
-       make defconfig
+          # --- 显式禁用常见高占用后台服务与多余组件 ---
+          # CONFIG_PACKAGE_samba4-server is not set
+          # CONFIG_PACKAGE_autosamba is not set
+          # CONFIG_PACKAGE_adguardhome is not set
+          # CONFIG_PACKAGE_smartdns is not set
+          # CONFIG_PACKAGE_mosdns is not set
+          # CONFIG_PACKAGE_dae is not set
+          # CONFIG_PACKAGE_daed is not set
+          # CONFIG_PACKAGE_sing-box is not set
+          # CONFIG_PACKAGE_xray-core is not set
+          # CONFIG_PACKAGE_v2ray-core is not set
+          # CONFIG_PACKAGE_miniupnpd-nftables is not set
+          # CONFIG_PACKAGE_ddns-scripts is not set
+          EOF
 
-       echo "=== 校验 SSL 与冲突敏感项 ==="
-       grep -E "CONFIG_PACKAGE_(libustream|luci-ssl|dnsmasq|ip-tiny|ip-full|luci-app-openclash)" .config
+          # 展开并补全依赖
+          make defconfig
 
-       # 编译前防呆检测：避免等 1 小时后在打包阶段才报错
-       if grep -q "^CONFIG_PACKAGE_libustream-mbedtls=y" .config && grep -q "^CONFIG_PACKAGE_libustream-openssl=y" .config; then
-         echo "ERROR: libustream-mbedtls 与 libustream-openssl 仍同时启用，终止编译！"
-         exit 1
-       fi
+          echo "=== 校验目标机型、SSL 后端与冲突敏感项 ==="
+          grep "CONFIG_TARGET_mediatek_filogic_DEVICE_qihoo_360t7=y" .config
+          grep -E "CONFIG_PACKAGE_(libustream|luci-ssl|dnsmasq|ip-tiny|ip-full|luci-app-openclash)" .config
+          grep -i "mtwifi" .config | head -n 20
+
+          # 编译前防呆检测：避免等 1 小时后在打包阶段才报 SSL 库冲突
+          if grep -q "^CONFIG_PACKAGE_libustream-mbedtls=y" .config && grep -q "^CONFIG_PACKAGE_libustream-openssl=y" .config; then
+            echo "ERROR: libustream-mbedtls 与 libustream-openssl 仍同时启用，终止编译！"
+            exit 1
+          fi
 
       - name: 5. 预置最新 Mihomo (arm64) 内核并自定义默认 IP
         working-directory: openwrt
         run: |
-          # 修改默认 LAN IP（如填写）
           if [ -n "${{ github.event.inputs.lan_ip }}" ]; then
             sed -i "s/192\.168\.[0-9]\+\.1/${{ github.event.inputs.lan_ip }}/g" package/base-files/files/bin/config_generate
           fi
 
-          # 预置最新 arm64 版 Mihomo 内核到 SquashFS，免去刷机后下载失败并节省闪存
           mkdir -p files/etc/openclash/core
           MIHOMO_URL=$(curl -fsSL https://api.github.com/repos/MetaCubeX/mihomo/releases/latest \
             | grep -oE 'https://[^"]+mihomo-linux-arm64-v[0-9.]+\.gz' | head -n 1)
@@ -161,7 +176,13 @@ jobs:
       - name: 7. 编译固件
         working-directory: openwrt
         run: |
-          make -j$(nproc) || make -j1 V=s
+          make -j$(nproc) || {
+            echo "=== 触发详细报错复现 ==="
+            make -j1 V=sc 2>&1 | tee build_err.log
+            echo "=== 提取 Collected errors / Error 摘要 ==="
+            grep -B 5 -A 15 -E "Collected errors|check_data_file_clashes|satisfy_dependencies_for|No space left" build_err.log || tail -n 80 build_err.log
+            exit 1
+          }
 
       - name: 8. 整理并上传固件产物
         uses: actions/upload-artifact@v4
