@@ -1,0 +1,126 @@
+name: Build ImmortalWrt for 360 T7
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_branch:
+        description: '源码分支'
+        required: true
+        default: 'openwrt-24.10-6.6'
+        type: string
+      config_file:
+        description: '配置文件路径（相对仓库根目录）'
+        required: true
+        default: '360t7.config'
+        type: string
+      upload_release:
+        description: '编译完成后发布到 GitHub Releases'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  REPO_URL: https://github.com/padavanonly/immortalwrt-mt798x-mtwifi
+  TZ: Asia/Shanghai
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free up disk space
+        run: |
+          df -hT
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /usr/local/share/powershell
+          sudo docker image prune --all --force || true
+          sudo apt-get clean
+          df -hT
+
+      - name: Install build dependencies
+        run: |
+          sudo -E apt-get -qq update
+          sudo -E apt-get -qq install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler fastjar flex gawk gettext \
+            gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool \
+            libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses5-dev libncursesw5-dev libpython3-dev libreadline-dev \
+            libssl-dev libtool lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch \
+            pkgconf python3 python3-pip python3-ply python3-docutils python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
+            upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+          sudo -E apt-get -qq autoremove --purge
+          sudo -E apt-get -qq clean
+
+      - name: Clone ImmortalWrt source
+        run: |
+          git clone -b "${{ inputs.repo_branch }}" --single-branch --depth 1 "$REPO_URL" openwrt
+          cd openwrt
+          echo "SOURCE_COMMIT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "BUILD_DATE=$(date +%Y%m%d-%H%M)" >> "$GITHUB_ENV"
+
+      - name: Update and install feeds
+        working-directory: openwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Load 360 T7 config and verify target
+        run: |
+          test -f "${{ inputs.config_file }}"
+          cp -f "${{ inputs.config_file }}" openwrt/.config
+          cd openwrt
+          make defconfig
+          grep -E "^CONFIG_TARGET_mediatek_filogic_DEVICE_qihoo_360t7=y$" .config
+          echo "=== Target verified: qihoo_360t7 ==="
+
+      - name: Download package sources
+        working-directory: openwrt
+        run: |
+          make download -j8
+          find dl -size -1024c -exec ls -l {} \;
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: Compile firmware
+        working-directory: openwrt
+        run: |
+          echo "Using $(nproc) CPU threads"
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Organize firmware files
+        run: |
+          mkdir -p output
+          TARGET_DIR="openwrt/bin/targets/mediatek/filogic"
+          cp -f "$TARGET_DIR"/*360t7* output/ || cp -f "$TARGET_DIR"/*.bin output/
+          cp -f "$TARGET_DIR"/sha256sums output/ 2>/dev/null || true
+          cp -f "$TARGET_DIR"/config.buildinfo output/ 2>/dev/null || true
+          cp -f openwrt/.config output/final.config
+          ls -lh output/
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: immortalwrt-360t7-${{ env.BUILD_DATE }}-${{ env.SOURCE_COMMIT }}
+          path: output/*
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: inputs.upload_release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: 360t7-${{ env.BUILD_DATE }}
+          name: ImmortalWrt 360 T7 (${{ env.BUILD_DATE }} / ${{ env.SOURCE_COMMIT }})
+          body: |
+            - **源码仓库**：`${{ env.REPO_URL }}`
+            - **分支 / 提交**：`${{ inputs.repo_branch }}` @ `${{ env.SOURCE_COMMIT }}`
+            - **配置文件**：`${{ inputs.config_file }}`
+            - **默认管理地址**：`192.168.6.1`（用户名 `root`，默认无密码）
+            - **刷机提示**：适用于 360 T7 108M U-Boot 分区，Web 或 U-Boot 升级请选择 `sysupgrade.bin`
+          files: output/*
